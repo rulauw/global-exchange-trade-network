@@ -1,0 +1,713 @@
+---
+title: "Global Exchange: Culture, Power & Global Trade"
+subtitle: "Does culture or economic power better explain who trades with whom?"
+author: "Ruthie Lartey, Veda Aarushi Gollapalli, Harshitha Madana, Rebecca Song"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: cosmo
+    highlight: tango
+    toc: true
+    toc_float: true
+    code_folding: show
+    number_sections: true
+---
+
+```{r setup-opts, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", out.width = "100%")
+```
+
+# Narrative summary {-}
+
+International trade connects countries with very different cultures, economies and political histories. But what makes two countries important trading partners? Do countries tend to trade with others that share similar cultural values, or are their relationships better explained by economic size, wealth and geography?
+
+We explore this question by treating global trade as a network. Rather than looking at countries in isolation, we examine their relationships, identify trading communities, and investigate what the countries within those communities have in common. Our analysis asks three related questions:
+
+- How is the global trade network organized?
+- Are major trading partners culturally or economically similar?
+- Does cultural similarity still matter when we account for economic size and geography?
+
+We built a network of 2023 merchandise exports (UN Comtrade) and joined it to economic indicators (World Bank), cultural scores (Hofstede) and geographic ties (CEPII). We used community detection to find trading groups, assortativity and normalized mutual information to ask whether partners resemble each other, a gravity regression to test whether culture still matters once distance and size are controlled, and a two-mode (affiliation) network to cluster countries by profile. Each step answers a doubt left by the one before it.
+
+Our main finding is more nuanced than "culture versus economic power." **Cultural similarity helps explain who countries form strong trading relationships with, while economic size and geographic distance are much stronger predictors of how much countries trade.** Because trade can also spread culture, we treat every result as an association, not a cause.
+
+# Data and setup
+
+## The four data sources
+
+To study these relationships we needed to know not only how much countries trade, but also their cultural characteristics, economic conditions and geographic relationships. We combined four datasets.
+
+| Source | What it gives us | Who collected it / when | Link |
+|---|---|---|---|
+| **UN Comtrade** | Merchandise exports between countries in 2023, in US dollars. **Vertices** are countries; a directed, weighted **edge** runs from A to B and is the value of A's exports to B | National customs authorities report to the UN Statistics Division; we downloaded annual 2023, all commodities, on 30 November 2026 | <https://comtradeplus.un.org/> |
+| **World Bank WDI** | GDP, GDP per capita, trade openness (% of GDP) for 2023, and the Gini index (most recent value, 2020-2025) | World Bank, from national statistical offices and the Poverty and Inequality Platform | <https://databank.worldbank.org/source/world-development-indicators> |
+| **Hofstede** | Power distance (attitudes toward hierarchy) and individualism (individual independence versus collective identity) | Geert Hofstede and later researchers, from employee surveys; about 100 countries | <https://geerthofstede.com/research-and-vsm/dimension-data-matrix/> |
+| **CEPII Gravity** | Distance, shared official language, colonial ties and common borders between pairs of countries | CEPII (Conte, Cotterlaz and Mayer, 2022), version V202211, latest year (2021) | <https://www.cepii.fr/CEPII/en/bdd_modele/bdd_modele_item.asp?id=8> |
+
+Country names are not consistent across the datasets, so we join them on **ISO3 country codes**. The original CEPII download is over 1 GB, so we reduced it to the year and variables our analysis needs. That makes the project easier to run without removing anything our research question depends on. The files are in the `data/` folder, and the chunk that created the reduced file is included below but not run.
+
+## Packages and settings
+
+We use `igraph` for network construction and analysis, `data.table` for data processing and `readxl` to import the World Bank file. We set a random seed so the results can be reproduced. The main analysis keeps each country's five largest trading partners, runs Louvain community detection from 50 different seeds, and uses 2,000 permutations to judge whether the patterns we see could plausibly happen by chance.
+
+```{r pkgs}
+suppressPackageStartupMessages({
+  library(igraph)
+  library(data.table)
+  library(readxl)
+})
+set.seed(411)
+
+paths <- list(
+  comtrade = "data/UNComtrade-trade-statistics-official-CAHS-20261130-2317.csv",
+  wdi      = "data/P_Data_Extract_From_World_Development_Indicators.xlsx",
+  hofstede = "data/culture_factor_countries.csv",
+  cepii    = "data/cepii_gravity_slim.csv"
+)
+out_dir    <- "output"
+K_PARTNERS <- 5      # backbone: each country keeps its 5 strongest trade partners
+N_SEEDS    <- 50     # Louvain is random, so run it many times and keep the best
+N_PERM     <- 2000   # permutations for the culture-vs-power tests
+dir.create(out_dir, showWarnings = FALSE)
+```
+
+```{r cepii-slim, eval = FALSE}
+# NOT RUN: how data/cepii_gravity_slim.csv was made from the original 1.25 GB download
+g_all <- fread("Gravity_csv_V202211/Gravity_V202211.csv",
+               select = c("year", "iso3_o", "iso3_d", "dist", "comlang_off", "col_dep_ever", "contig"))
+fwrite(g_all[year == max(year, na.rm = TRUE)], "data/cepii_gravity_slim.csv")
+```
+
+## Building the trade network from Comtrade
+
+We represent each country as a node and its exports to another country as a directed, weighted edge: the direction says who exports to whom, and the weight is the dollar value. Not every country reports its own exports. When an exporter's record is missing we use the importing country's record of the same trade instead. This is called **mirror reporting**, and it recovers relationships that would otherwise be missing.
+
+
+```{r comtrade}
+# ---- 1. Trade network (UN Comtrade) -----------------------------------------
+# tie = exports from A to B in US$; fill gaps with partner-reported imports (mirror)
+tr <- fread(paths$comtrade,
+            select = c("reporterISO", "partnerISO", "flowDesc", "primaryValue", "cmdCode"))
+tr <- tr[cmdCode == "TOTAL" & grepl("^[A-Z]{3}$", reporterISO) &
+           grepl("^[A-Z]{3}$", partnerISO) & reporterISO != partnerISO &
+           primaryValue > 0]
+ex <- tr[flowDesc == "Export", .(v_exp = sum(primaryValue)), by = .(src = reporterISO, dst = partnerISO)]
+im <- tr[flowDesc == "Import", .(v_imp = sum(primaryValue)), by = .(src = partnerISO, dst = reporterISO)]
+edges <- merge(ex, im, by = c("src", "dst"), all = TRUE)
+edges[, value := fifelse(!is.na(v_exp), v_exp, v_imp)]
+edges[, source := fifelse(!is.na(v_exp), "reported", "mirror")]
+cat(sprintf("Comtrade: %d nodes, %d directed ties (%d reported, %d mirror)\n",
+            uniqueN(c(edges$src, edges$dst)), nrow(edges),
+            sum(edges$source == "reported"), sum(edges$source == "mirror")))
+```
+
+```{r comtrade-n, echo=FALSE}
+n_all <- uniqueN(c(edges$src, edges$dst)); n_rep <- sum(edges$source == "reported"); n_mir <- sum(edges$source == "mirror")
+```
+
+The initial network contains **`r n_all`** countries and territories connected by **`r format(nrow(edges), big.mark=",")`** directed ties: `r format(n_rep, big.mark=",")` from direct export records and `r format(n_mir, big.mark=",")` (about `r round(100*n_mir/nrow(edges))`%) from mirror records. It is extremely connected, so knowing *whether* two countries trade tells us very little. We focus on the *strength* of trade connections instead.
+
+## Economic power and culture
+
+We use GDP for the overall size of an economy, GDP per capita for prosperity, and trade openness (trade as a share of GDP) for how important international trade is to the economy. We also include the Gini index of income inequality. Inequality isn't measured every year for every country, so we use each country's most recent value from 2020 to 2025.
+
+
+```{r wdi}
+# ---- 2. Economic power (World Bank WDI) -------------------------------------
+wdi <- as.data.table(read_excel(paths$wdi, sheet = "Data"))[, 1:10]
+setnames(wdi, c("country", "iso3", "series", "code", paste0("y", 2020:2025)))
+wdi <- wdi[!is.na(iso3) & !is.na(code)]
+ycols <- paste0("y", 2020:2025)
+wdi[, (ycols) := lapply(.SD, function(x) suppressWarnings(as.numeric(x))), .SDcols = ycols]
+w23 <- dcast(wdi[, .(iso3, code, v = y2023)], iso3 ~ code, value.var = "v")
+gini <- wdi[code == "SI.POV.GINI"]
+gini[, gini := apply(as.matrix(.SD), 1, function(r) { r <- r[!is.na(r)]; if (length(r)) tail(r, 1) else NA_real_ }),
+     .SDcols = ycols]                        # most recent value, 2020-2025
+econ <- merge(w23, gini[, .(iso3, gini)], by = "iso3", all.x = TRUE)
+setnames(econ, c("NY.GDP.MKTP.CD", "NY.GDP.PCAP.CD", "NE.TRD.GNFS.ZS"), c("gdp", "gdppc", "openness"))
+econ <- econ[, .(iso3, gdp, gdppc, openness, gini)]
+```
+
+For culture we use two of Hofstede's dimensions: **power distance** (how much a society accepts unequal distributions of power and authority) and **individualism** (how much it emphasizes individual independence rather than collective identity). They give us measurable cultural indicators, although they can't capture the full complexity of a country's culture.
+
+Hofstede's file uses country names, not codes. We match those names to ISO3 using the World Bank's country names plus a short hand-made list of naming differences (for example "Czech Rep." and "Korea South"). Anything still unmatched is printed so it can be checked.
+
+
+```{r hofstede}
+# ---- 3. Culture (Hofstede): match to ISO3 ------------------------------------
+hof <- fread(paths$hofstede)
+setnames(hof, tolower(trimws(names(hof))))
+setnames(hof, c("power distance", "individualism"), c("pdi", "idv"), skip_absent = TRUE)
+hof[, pdi := suppressWarnings(as.numeric(pdi))]
+hof[, idv := suppressWarnings(as.numeric(idv))]
+norm <- function(x) gsub("[^a-z]", "", tolower(iconv(x, to = "ASCII//TRANSLIT")))
+name2iso <- unique(wdi[, .(key = norm(country), iso3)])
+alias <- c(usa = "USA", unitedstates = "USA", greatbritain = "GBR", uk = "GBR",
+           koreasouth = "KOR", southkorea = "KOR", czechrep = "CZE", czechrepublic = "CZE",
+           slovakrep = "SVK", slovakia = "SVK", russia = "RUS", iran = "IRN", vietnam = "VNM",
+           egypt = "EGY", venezuela = "VEN", syria = "SYR", hongkong = "HKG", macau = "MAC",
+           turkey = "TUR", kyrgyzstan = "KGZ", laos = "LAO", gambia = "GMB", bahamas = "BHS",
+           brunei = "BRN", yemen = "YEM", ivorycoast = "CIV", dominicanrep = "DOM",
+           trinidadandtobago = "TTO", bosniaherzegovina = "BIH", bosnia = "BIH",
+           macedonia = "MKD", northmacedonia = "MKD", moldova = "MDA", taiwan = "TWN",
+           puertorico = "PRI", capeverde = "CPV", kosovo = "XKX", congodemrep = "COD", tanzania = "TZA")
+if (!"iso3" %in% names(hof)) {
+  hof[, key := norm(country)]
+  hof[, iso3 := alias[key]]
+  hof[is.na(iso3), iso3 := name2iso$iso3[match(key, name2iso$key)]]
+  unmatched <- hof[is.na(iso3), country]
+  if (length(unmatched)) cat("Hofstede names not matched to ISO3 (check/add to `alias`):",
+                             paste(unmatched, collapse = "; "), "\n")
+}
+hof <- hof[!is.na(iso3) & !is.na(pdi) & !is.na(idv), .(iso3, pdi, idv)]
+hof <- hof[, .(pdi = mean(pdi), idv = mean(idv)), by = iso3]
+```
+
+## Distance, language and colonial ties
+
+Countries may trade a lot because they are close, speak the same language or share a history, and those same factors can also make them culturally similar. That makes culture hard to separate from geography. We bring in these variables from CEPII so we can look at culture while accounting for some of these alternative explanations.
+
+
+```{r cepii}
+# ---- 4. Geography (CEPII gravity): distance, language, colonial ties ----------
+# the gravity file is huge (1+ GB), so read only the columns we need
+hdr <- names(fread(paths$cepii, nrows = 0))
+want <- intersect(c("year", "iso3_o", "iso3_d", "iso_o", "iso_d", "dist", "distw", "distcap",
+                    "comlang_off", "comlang_ethno", "col_dep_ever", "colony", "col_ever", "contig"), hdr)
+cp <- fread(paths$cepii, select = want)
+setnames(cp, sub("^iso_o$", "iso3_o", sub("^iso_d$", "iso3_d", names(cp))))
+if ("year" %in% names(cp)) cp <- cp[year == max(year, na.rm = TRUE)]
+pick <- function(...) { n <- c(...); n[n %in% names(cp)][1] }
+col_dist <- pick("dist", "distw", "distcap")
+col_lang <- pick("comlang_off", "comlang_ethno")
+col_colony <- pick("col_dep_ever", "colony", "col_ever")
+col_contig <- pick("contig")
+stopifnot(!is.na(col_dist))
+cep <- cp[, .(iso3_o, iso3_d, dist = get(col_dist),
+              lang = if (!is.na(col_lang)) get(col_lang) else 0,
+              colony = if (!is.na(col_colony)) get(col_colony) else 0,
+              contig = if (!is.na(col_contig)) get(col_contig) else 0)]
+cep[, `:=`(a = pmin(iso3_o, iso3_d), b = pmax(iso3_o, iso3_d))]
+cep <- cep[, .(dist = mean(dist, na.rm = TRUE), lang = max(lang, na.rm = TRUE),
+               colony = max(colony, na.rm = TRUE), contig = max(contig, na.rm = TRUE)), by = .(a, b)]
+```
+
+## Which countries are included?
+
+We keep only the countries present in all four sources, so every figure uses the same set and can be compared directly.
+
+
+```{r sample}
+# ---- 5. Analysis sample: countries in ALL four sources ------------------------
+att <- Reduce(function(x, y) merge(x, y, by = "iso3"), list(econ, hof))
+att <- att[complete.cases(gdp, gdppc, openness, pdi, idv)]
+trade_nodes <- unique(c(edges$src, edges$dst))
+in_cep <- unique(c(cep$a, cep$b))
+S <- sort(intersect(intersect(att$iso3, trade_nodes), in_cep))
+cat(sprintf("Analysis sample: %d countries in all four sources\n", length(S)))
+cat(sprintf("Dropped from the trade network: %d countries (%s ...)\n",
+            length(setdiff(trade_nodes, S)), paste(head(sort(setdiff(trade_nodes, S)), 8), collapse = ", ")))
+att <- att[iso3 %in% S][match(S, iso3)]
+att[, `:=`(lgdp = log10(gdp), lgdppc = log10(gdppc))]
+dropped <- merge(data.table(iso3 = setdiff(trade_nodes, S)), econ, by = "iso3", all.x = TRUE)
+cat(sprintf("Median GDP per capita: kept $%s vs dropped $%s\n",
+            format(round(median(att$gdppc)), big.mark = ","),
+            format(round(median(dropped$gdppc, na.rm = TRUE)), big.mark = ",")))
+```
+
+```{r dropped-note, echo=FALSE}
+kept_pc <- median(att$gdppc); drop_pc <- median(dropped$gdppc, na.rm = TRUE)
+```
+
+After merging we have **`r length(S)` countries** with the information our main analysis needs. The countries we lose are not random. The median GDP per capita of the countries we keep is about \$`r format(round(kept_pc), big.mark=",")`, compared with about \$`r format(round(drop_pc), big.mark=",")` among the dropped countries that have economic data. Hofstede's limited coverage is the main reason. This introduces a sampling bias toward wealthier economies: the sample covers a large share of the world economy, but our findings may represent smaller and lower-income countries less well.
+
+## Creating a more readable trade network
+
+`g_dir` is the directed network for our final sample. `g_full` combines imports and exports between each pair into one undirected edge that represents total bilateral trade. We then build a **backbone** `g`: each country keeps its five largest trading partners, and a connection stays whenever *either* country names the other as one of its top five.
+
+
+```{r networks}
+# ---- 6. Build the networks ---------------------------------------------------
+e <- edges[src %in% S & dst %in% S, .(src, dst, weight = value)]
+g_dir <- graph_from_data_frame(e, directed = TRUE, vertices = data.frame(name = S))
+for (v in c("gdp", "gdppc", "openness", "gini", "pdi", "idv", "lgdp", "lgdppc"))
+  g_dir <- set_vertex_attr(g_dir, v, value = att[[v]])
+cat(sprintf("Directed trade network: %d nodes, %d ties, density %.3f, reciprocity %.3f\n",
+            vcount(g_dir), ecount(g_dir), edge_density(g_dir), reciprocity(g_dir)))
+
+# undirected "total trade" network (collapse both directions, sum the dollars)
+g_full <- as_undirected(g_dir, mode = "collapse", edge.attr.comb = list(weight = "sum"))
+cat(sprintf("Undirected total-trade network: density %.3f\n", edge_density(g_full)))
+
+# backbone: keep each country's K strongest partners (an edge survives if either end keeps it)
+ed <- as.data.table(as_data_frame(g_full, what = "edges"))
+long <- rbind(ed[, .(from, to, weight)], ed[, .(from = to, to = from, weight)])
+top <- long[order(-weight), head(.SD, K_PARTNERS), by = from]
+keep_key <- unique(top[, paste(pmin(from, to), pmax(from, to))])
+ends_m <- ends(g_full, E(g_full))
+key_all <- paste(pmin(ends_m[, 1], ends_m[, 2]), pmax(ends_m[, 1], ends_m[, 2]))
+g <- subgraph_from_edges(g_full, which(key_all %in% keep_key), delete.vertices = FALSE)
+cat(sprintf("Backbone (top %d partners each): %d ties, density %.3f, %d component(s)\n",
+            K_PARTNERS, ecount(g), edge_density(g), components(g)$no))
+```
+
+```{r net-note, echo=FALSE}
+```
+
+The directed network for our final sample has **`r format(ecount(g_dir), big.mark=",")`** ties, a density of **`r round(edge_density(g_dir), 3)`** and a reciprocity of **`r round(reciprocity(g_dir), 3)`**. In other words, almost every pair of countries trades, and nearly all of that trade runs in both directions. Even the undirected total-trade network has a density of `r round(edge_density(g_full), 3)`, which is far too dense to read or to find communities in.
+
+The backbone reduces it to **`r ecount(g)`** edges and a density of **`r round(edge_density(g), 3)`** while keeping all `r vcount(g)` countries in `r components(g)$no` connected component. Because each country keeps *its own* strongest partners, smaller economies are not dropped just because their trade volumes are lower than those of major powers. This is the minimum-tie threshold that makes the plots and the community structure interpretable.
+
+## Understanding countries' positions in the network
+
+Being important in a trade network can mean more than one thing. A country may matter because it trades large amounts, or because it connects countries that would otherwise be far apart. We capture the two roles with two centrality measures.
+
+**Strength** (weighted degree) is the total value of a country's trade relationships. We calculate it separately for incoming and outgoing trade to tell major importers from major exporters. **Betweenness centrality** counts how often a country sits on the shortest paths between other countries, so high-betweenness countries act as structural bridges.
+
+Betweenness treats weights as *distances*, and a stronger trade tie should mean a closer connection. So we use the inverse of the trade weight when computing shortest paths. We also take a log of the trade values first so that a few enormous flows don't dominate.
+
+
+```{r position}
+# ---- 7. Position: strength and betweenness -----------------------------------
+# class note: betweenness treats weights as DISTANCES, so use the inverse of tie strength
+rescale <- function(x) (x - min(x)) / (max(x) - min(x))
+E(g)$w <- log10(E(g)$weight); E(g)$w <- E(g)$w - min(E(g)$w) + 1   # positive, tames the dominance of giants
+V(g)$strength_out <- strength(g_dir, mode = "out", weights = E(g_dir)$weight)[V(g)$name]
+V(g)$strength_in  <- strength(g_dir, mode = "in",  weights = E(g_dir)$weight)[V(g)$name]
+V(g)$between <- betweenness(g, weights = 1 / E(g)$w, directed = FALSE)
+```
+
+# Identifying trading communities
+
+Rather than assigning countries to continents or existing trade blocs, we let the network reveal its own communities. We use the **Louvain algorithm**, which groups countries by maximizing **modularity**: high modularity means connections within communities are denser than a baseline would predict. Louvain can give different answers depending on where it starts, so we run it from `r N_SEEDS` different seeds and keep the best result.
+
+We also wanted to know whether the communities appear only because a few countries have very many partners. To test this we generated 200 randomized networks that keep each country's number of connections but rearrange who those connections are with. This is a fairer baseline for a hub-heavy trade network than a plain random graph.
+
+
+```{r louvain}
+# ---- 8. Trading groups: Louvain (many seeds, keep the best) --------------------
+runs <- lapply(seq_len(N_SEEDS), function(s) { set.seed(s); cluster_louvain(g, weights = E(g)$w) })
+mods <- sapply(runs, modularity)
+comm <- runs[[which.max(mods)]]
+k <- length(comm)
+cat(sprintf("Louvain over %d seeds: modularity %.3f to %.3f; %s communities. Best: %d communities, Q = %.3f\n",
+            N_SEEDS, min(mods), max(mods),
+            paste(range(sapply(runs, length)), collapse = "-"), k, max(mods)))
+# is that more modular than chance? Compare with graphs where every country keeps its number of
+# partners but the partners are shuffled (a fairer null than G(n,m) for a hub-heavy trade network)
+set.seed(411)
+q_obs <- modularity(cluster_louvain(g, weights = NA))
+q_rand <- replicate(200, modularity(cluster_louvain(rewire(g, keeping_degseq(niter = 10 * ecount(g))))))
+cat(sprintf("Unweighted Louvain Q = %.3f vs degree-preserving random mean %.3f (share of random >= observed: %.3f)\n",
+            q_obs, mean(q_rand), mean(q_rand >= q_obs)))
+V(g)$comm <- as.integer(membership(comm))
+V(g_full)$comm <- V(g)$comm[match(V(g_full)$name, V(g)$name)]
+```
+
+```{r louv-note, echo=FALSE}
+q_best <- round(max(mods), 3); q_lo <- round(min(mods), 3)
+```
+
+Across the `r N_SEEDS` runs the number of communities ranged from `r min(sapply(runs, length))` to `r max(sapply(runs, length))` and modularity from **`r q_lo` to `r q_best`**. The best run has **`r k` communities**. The observed unweighted modularity is `r round(q_obs, 3)`, compared with an average of `r round(mean(q_rand), 3)` across the randomized networks, and `r round(100 * mean(q_rand >= q_obs))`% of the randomized networks reached the observed value. So the community structure reflects real patterns in how trading relationships are arranged, not just the degree distribution.
+
+The variation across runs also shows that community membership is not completely fixed. We interpret the `r k`-community solution as a useful representation of global trade, not the only possible grouping.
+
+# Visualizing and understanding the trade network
+
+## Are trading partners similar?
+
+Finding communities tells us who is closely connected, but not what those countries have in common. To investigate, we use **assortativity**. Positive assortativity means connected countries tend to have similar values of a trait, and negative means connected countries tend to differ. For each trait we shuffle its values across countries 2,000 times while keeping the network fixed, which gives a baseline of what chance produces.
+
+We also calculate **normalized mutual information (NMI)** to see whether the trading communities line up with groups of countries that have similar traits. The two methods answer related but different questions: assortativity looks at individual trading relationships, and NMI looks at the composition of whole communities. Permutation p-values are reported as below 0.001 when none of the 2,000 shuffles reached the observed value, since 2,000 shuffles can't show a probability of exactly zero.
+
+
+```{r assort}
+# ---- 9. Culture vs economic power: do trade partners resemble each other? -------
+# assortativity = correlation between the two ends of a tie. Compare it with
+# 2000 shuffles of the attribute across countries (like the random-graph tests in class)
+attrs <- c("Power distance (culture)" = "pdi", "Individualism (culture)" = "idv",
+           "GDP (economic power)" = "lgdp", "GDP per capita (economic power)" = "lgdppc",
+           "Trade openness (economic)" = "openness")
+group <- c("culture", "culture", "power", "power", "power")
+obs <- sapply(attrs, function(a) assortativity(g, values = vertex_attr(g, a), directed = FALSE))
+null <- sapply(attrs, function(a) {
+  x <- vertex_attr(g, a)
+  replicate(N_PERM, assortativity(g, values = sample(x), directed = FALSE))
+})
+res <- data.table(measure = names(attrs), group = group, assortativity = obs,
+                  null_mean = colMeans(null),
+                  null_lo = apply(null, 2, quantile, 0.025), null_hi = apply(null, 2, quantile, 0.975),
+                  z = (obs - colMeans(null)) / apply(null, 2, sd),
+                  p_perm = sapply(seq_along(obs), function(i) mean(abs(null[, i] - mean(null[, i])) >= abs(obs[i] - mean(null[, i])))))
+print(cbind(res[, .(measure, assortativity = round(assortativity, 3), z = round(z, 2))],
+            p = ifelse(res$p_perm < 0.001, "<0.001", sprintf("%.3f", res$p_perm))))
+fwrite(res, file.path(out_dir, "results_assortativity.csv"))
+
+# do the trading communities line up with culture / power groups? (NMI, as in class)
+tert <- function(x) cut(x, quantile(x, 0:3 / 3), labels = FALSE, include.lowest = TRUE)
+nmi_tab <- rbindlist(lapply(seq_along(attrs), function(i) {
+  grp <- tert(vertex_attr(g, attrs[i]))
+  o <- compare(V(g)$comm, grp, method = "nmi")
+  n <- replicate(N_PERM, compare(V(g)$comm, sample(grp), method = "nmi"))
+  data.table(measure = names(attrs)[i], group = group[i], nmi = o, null_mean = mean(n), p = mean(n >= o))
+}))
+print(cbind(nmi_tab[, .(measure, nmi = round(nmi, 3), null_mean = round(null_mean, 3))],
+            p = ifelse(nmi_tab$p < 0.001, "<0.001", sprintf("%.3f", nmi_tab$p))))
+fwrite(nmi_tab, file.path(out_dir, "results_nmi.csv"))
+```
+
+## How do trading communities interact?
+
+The backbone still has hundreds of ties, which makes it hard to see how the communities connect. We simplify by contracting each community into a single **super-node**. The edges between super-nodes carry the combined bilateral trade between their member countries, taken from the full trade network, so thin backbone ties don't distort the picture.
+
+
+```{r supernodes}
+# ---- 10. Super-node graph: one node per trading community ----------------------
+sg <- contract(g_full, V(g_full)$comm, vertex.attr.comb = "ignore")
+sg <- simplify(sg, remove.loops = TRUE, edge.attr.comb = list(weight = "sum", "ignore"))
+comm_info <- rbindlist(lapply(seq_len(k), function(i) {
+  m <- V(g)[V(g)$comm == i]
+  data.table(comm = i, n = length(m),
+             top = paste(head(m$name[order(-m$strength_out)], 3), collapse = ", "))
+}))
+fwrite(comm_info, file.path(out_dir, "results_communities.csv"))
+fwrite(data.table(country = V(g)$name, community = V(g)$comm,
+                  strength_out = V(g)$strength_out, strength_in = V(g)$strength_in,
+                  betweenness = V(g)$between, pdi = V(g)$pdi, idv = V(g)$idv, gdp = V(g)$gdp)[order(community, -strength_out)],
+       file.path(out_dir, "results_countries.csv"))
+print(comm_info)
+```
+
+```{r sg-share, echo=FALSE}
+sgd <- as.data.table(as_data_frame(sg, what = "edges"))
+sgd[, share := weight / sum(weight)]
+big <- sgd[which.max(share)]
+```
+
+## Figure 1: the structure of global trade
+
+Figure 1 has four panels. **A** shows the backbone coloured by trading community (orange edges cross between communities). **B** keeps the same layout and colours countries by power distance. **C** shows the communities as super-nodes. **D** shows the assortativity test.
+
+```{r fig1-draw, fig.keep = "none"}
+# ---- 11. FIGURE 1: one static image ---------------------------------------------
+set.seed(411)
+lay <- layout_with_fr(g, weights = E(g)$w, niter = 3000)
+lay <- norm_coords(lay, -1, 1, -1, 1)
+cols_comm <- hcl.colors(k, "Dark 3")
+vcol_comm <- cols_comm[V(g)$comm]
+vsize <- 3 + 12 * rescale(V(g)$lgdp)
+ends_g <- ends(g, E(g), names = FALSE)
+cross <- V(g)$comm[ends_g[, 1]] != V(g)$comm[ends_g[, 2]]
+ecol <- ifelse(cross, adjustcolor("darkorange3", 0.40), adjustcolor("gray45", 0.30))
+ewid <- 0.3 + 2.5 * rescale(E(g)$w)
+lab_ids <- union(order(-V(g)$strength_out)[1:8], order(-V(g)$between)[1:8])
+vlab <- rep(NA_character_, vcount(g)); vlab[lab_ids] <- V(g)$name[lab_ids]
+
+png(file.path(out_dir, "fig1_main.png"), width = 4200, height = 3600, res = 300)
+layout(matrix(1:4, 2, byrow = TRUE))
+par(oma = c(3.5, 0, 4, 0))
+
+# A: trading groups
+par(mar = c(0.5, 0.5, 2.5, 0.5))
+plot(g, layout = lay, vertex.size = vsize, vertex.color = vcol_comm, vertex.frame.color = "white",
+     vertex.label = vlab, vertex.label.cex = 0.7, vertex.label.color = "black", vertex.label.font = 2,
+     vertex.label.dist = 0.35 + 0.1 * vsize, vertex.label.degree = -pi / 2,
+     edge.color = ecol, edge.width = ewid, edge.curved = 0)
+title("A. Trading groups (Louvain communities)", adj = 0, cex.main = 1.1)
+legend("bottomleft", bty = "n", cex = 0.75, pt.cex = 1.4, pch = 21, pt.bg = cols_comm, col = "white",
+       title = "Trading group",
+       legend = sprintf("%d: %s (n=%d)", comm_info$comm, comm_info$top, comm_info$n))
+legend("topright", bty = "n", cex = 0.75, lwd = c(2, 2), col = c("gray45", "darkorange3"),
+       legend = c("tie inside a group", "tie between groups"))
+
+# B: same layout, colored by culture
+par(mar = c(0.5, 0.5, 2.5, 0.5))
+pal <- hcl.colors(100, "YlOrRd", rev = TRUE)
+pcol <- pal[1 + round(99 * rescale(V(g)$pdi))]
+plot(g, layout = lay, vertex.size = vsize, vertex.color = pcol, vertex.frame.color = "gray30",
+     vertex.label = vlab, vertex.label.cex = 0.7, vertex.label.color = "black", vertex.label.font = 2,
+     vertex.label.dist = 0.35 + 0.1 * vsize, vertex.label.degree = -pi / 2,
+     edge.color = adjustcolor("gray45", 0.25), edge.width = ewid * 0.7)
+title("B. Same map, colored by power distance (culture)", adj = 0, cex.main = 1.1)
+legend("bottomleft", bty = "n", cex = 0.8, pt.cex = 1.6, pch = 21, pt.bg = pal[c(1, 50, 100)],
+       title = "Power distance",
+       legend = c(sprintf("low (%d)", round(min(V(g)$pdi))), "medium", sprintf("high (%d)", round(max(V(g)$pdi)))))
+
+# C: super-node graph
+par(mar = c(0.5, 0.5, 2.5, 0.5))
+share <- E(sg)$weight / sum(E(sg)$weight)
+slab <- sprintf("Group %d\n%d countries\n%s", comm_info$comm, comm_info$n, comm_info$top)
+plot(sg, layout = layout_in_circle(sg), vertex.size = 18 + 2.2 * comm_info$n,
+     vertex.color = adjustcolor(cols_comm, 0.9), vertex.frame.color = "white",
+     vertex.label = slab, vertex.label.cex = 0.62, vertex.label.color = "black",
+     edge.width = 1 + 18 * share / max(share), edge.color = adjustcolor("gray30", 0.5),
+     edge.label = ifelse(share >= 0.03, sprintf("%.0f%%", 100 * share), ""), edge.label.cex = 0.7, edge.label.color = "gray15")
+title("C. Groups as super-nodes", adj = 0, cex.main = 1.1)
+mtext("node size = number of countries; edge width and label = share of all between-group trade (US$); labels under 3% hidden", side = 1, line = -0.5, cex = 0.6)
+
+# D: culture vs power
+par(mar = c(4, 12, 2.5, 1))
+ord <- rev(seq_len(nrow(res)))
+xr <- range(c(res$assortativity, res$null_lo, res$null_hi)) + c(-0.03, 0.03)
+plot(NA, xlim = xr, ylim = c(0.5, nrow(res) + 0.5), yaxt = "n", xlab = "Assortativity of trade partners (r)", ylab = "")
+abline(v = 0, col = "gray70", lty = 2)
+gc <- c(culture = "#7B3294", power = "#1B7837")
+for (i in seq_len(nrow(res))) {
+  y <- nrow(res) - i + 1
+  segments(res$null_lo[i], y, res$null_hi[i], y, lwd = 9, col = "gray85", lend = 1)
+  points(res$assortativity[i], y, pch = 19, cex = 1.8, col = gc[res$group[i]])
+  text(res$assortativity[i], y + 0.33, sprintf("r=%.2f", res$assortativity[i]), cex = 0.7)
+}
+axis(2, at = nrow(res):1, labels = res$measure, las = 1, tick = FALSE, cex.axis = 0.8)
+legend("topleft", bty = "n", cex = 0.75, pch = c(19, 19, 15), pt.cex = c(1.4, 1.4, 1.8),
+       col = c(gc, "gray85"), legend = c("culture", "economic power", "range expected by chance"))
+title("D. Do trade partners resemble each other?", adj = 0, cex.main = 1.1)
+
+mtext("Global Exchange: what is the structure of world trade, and do culture or economic power explain it?",
+      outer = TRUE, side = 3, line = 1.8, font = 2, cex = 1.3)
+mtext(sprintf("%d countries in all four sources; 2023 exports (UN Comtrade, mirror-filled). Backbone = each country's %d strongest trade partners. Node size = GDP; labels = largest exporters and bridges.",
+              vcount(g), K_PARTNERS), outer = TRUE, side = 1, line = 2.3, cex = 0.7)
+mtext(sprintf("Panel D: r above 0 = trade partners are alike on that trait, below 0 = unalike. Gray bar = 95%% range from %d random shuffles of the trait across countries.",
+              N_PERM), outer = TRUE, side = 1, line = 1.2, cex = 0.7)
+dev.off()
+```
+
+```{r fig1-show, echo = FALSE, out.width = "100%"}
+knitr::include_graphics(file.path(out_dir, "fig1_main.png"))
+```
+
+**Panel A: trading communities.** The `r k` communities resemble familiar regional trading patterns: a North American group centered on the United States, two groups containing major Asian economies, and several European-centered groups. They are not isolated, though. The orange edges show how a few major economies link different parts of the network. The labelled countries are the largest exporters and the highest-betweenness bridges, which highlights two different forms of importance.
+
+**Panel B: cultural similarities.** Here the layout is unchanged and countries are coloured by power distance, so we can compare culture directly with the communities in panel A. Some patterns show up, especially among Northern European countries, which tend to have low power distance. But the communities also contain countries with very different cultural values. Culture seems to explain *part* of the structure, and a picture alone cannot say how much.
+
+**Panel C: connections between communities.** The largest link is between the group containing **`r comm_info$top[as.integer(big$from)]`** and the group containing **`r comm_info$top[as.integer(big$to)]`**, which carries about **`r round(100 * big$share)`%** of all between-community trade. Distinct trading communities can still keep very large economic ties with each other.
+
+**Panel D: measuring similarity between trading partners.** The assortativity results give stronger evidence than the picture. Power distance has an assortativity of **`r round(res$assortativity[1], 3)`** and individualism **`r round(res$assortativity[2], 3)`**, and both fall outside the range produced by randomly assigning cultural values to countries. Countries connected through major trade relationships tend to be culturally alike more often than chance would produce.
+
+Economic traits show a more varied pattern. GDP per capita (`r round(res$assortativity[4], 3)`) and trade openness (`r round(res$assortativity[5], 3)`) are mildly positive, while total GDP is negative (**`r round(res$assortativity[3], 3)`**). The negative GDP result is interesting: large economies don't mainly trade with economies of their own size, and instead keep important ties with much smaller ones, a **hub-and-spoke** structure.
+
+NMI adds another distinction. GDP per capita (`r round(nmi_tab$nmi[4], 3)`) and trade openness (`r round(nmi_tab$nmi[5], 3)`) match the trading communities more closely than individualism (`r round(nmi_tab$nmi[2], 3)`) or power distance (`r round(nmi_tab$nmi[1], 3)`), and total GDP (`r round(nmi_tab$nmi[3], 3)`) shows no alignment beyond the randomized baseline. Put together, cultural similarity is more visible in *individual trading relationships*, while economic prosperity and openness are more closely tied to the *overall organization* of trading communities. The two tests aren't contradicting each other; they measure similarity at two different levels.
+
+# Analysis
+
+## Does culture still matter after accounting for economic size and geography?
+
+The assortativity results suggest that culturally similar countries are connected. But neighbouring countries often share culture, and larger economies naturally trade more, and assortativity alone can't tell us whether culture adds anything beyond those factors. So we fit a **gravity regression** with bilateral trade value as the outcome.
+
+The model includes the gaps in power distance, individualism and GDP per capita, plus economic size, geographic distance, shared language, colonial ties and common borders. "Combined GDP" is the sum of the two countries' log GDPs, which equals the log of their product. We standardize the predictors so the coefficients can be compared on a common scale.
+
+
+```{r gravity}
+# ---- 12. FIGURE 2: gravity controls (distance, language, colonial ties) ----------
+d <- as.data.table(as_data_frame(g_full, what = "edges"))
+d[, `:=`(a = pmin(from, to), b = pmax(from, to))]
+d <- merge(d, cep, by = c("a", "b"))
+ai <- match(d$a, att$iso3); bi <- match(d$b, att$iso3)
+d[, `:=`(ltrade = log10(weight),
+         d_pdi = abs(att$pdi[ai] - att$pdi[bi]), d_idv = abs(att$idv[ai] - att$idv[bi]),
+         d_gdppc = abs(att$lgdppc[ai] - att$lgdppc[bi]), size = att$lgdp[ai] + att$lgdp[bi],
+         ldist = log10(dist))]
+X <- data.frame(`Power-distance gap (culture)` = d$d_pdi, `Individualism gap (culture)` = d$d_idv,
+                `GDP-per-capita gap (economic)` = d$d_gdppc, `Combined GDP (economic)` = d$size,
+                `Distance (control)` = d$ldist, `Shared language (control)` = d$lang,
+                `Colonial tie (control)` = d$colony, `Border (control)` = d$contig, check.names = FALSE)
+X <- X[, sapply(X, function(z) sd(z, na.rm = TRUE) > 0), drop = FALSE]
+fit <- lm(d$ltrade ~ ., data = as.data.frame(scale(X)))
+ct <- summary(fit)$coefficients[-1, ]
+rownames(ct) <- gsub("`", "", rownames(ct))
+gr <- ifelse(grepl("culture", rownames(ct)), "culture", ifelse(grepl("economic", rownames(ct)), "power", "control"))
+cat(sprintf("\nGravity model on %d country pairs: R-squared = %.3f\n", nrow(d), summary(fit)$r.squared))
+print(data.frame(round(ct[, 1:3], 3), p = ifelse(ct[, 4] < 0.001, "<0.001", sprintf("%.3f", ct[, 4]))))
+fwrite(data.table(term = rownames(ct), group = gr, ct), file.path(out_dir, "results_gravity.csv"))
+```
+
+```{r fig2-draw, fig.keep = "none"}
+png(file.path(out_dir, "fig2_gravity.png"), width = 2800, height = 1800, res = 300)
+par(mar = c(6, 13, 3.2, 1))
+lo <- ct[, 1] - 1.96 * ct[, 2]; hi <- ct[, 1] + 1.96 * ct[, 2]
+yy <- nrow(ct):1
+gcol <- c(culture = "#7B3294", power = "#1B7837", control = "gray45")
+plot(NA, xlim = range(c(lo, hi, 0)), ylim = c(0.5, nrow(ct) + 0.5), yaxt = "n",
+     xlab = "Effect on log10 trade value (per 1 SD)", ylab = "")
+abline(v = 0, lty = 2, col = "gray60")
+segments(lo, yy, hi, yy, lwd = 3, col = gcol[gr]); points(ct[, 1], yy, pch = 19, cex = 1.6, col = gcol[gr])
+axis(2, at = yy, labels = rownames(ct), las = 1, tick = FALSE, cex.axis = 0.8)
+legend("bottomright", bty = "n", cex = 0.8, pch = 19, col = gcol, legend = c("culture", "economic power", "geography controls"))
+title("Does culture still matter once distance, language and size are controlled?", cex.main = 0.95, adj = 0)
+mtext("Negative gap effects = culturally similar countries trade more. Pairs are not independent, so treat CIs as optimistic.",
+      side = 1, line = 4.6, cex = 0.6)
+dev.off()
+```
+
+```{r fig2-show, echo = FALSE, out.width = "85%"}
+knitr::include_graphics(file.path(out_dir, "fig2_gravity.png"))
+```
+
+The model covers **`r format(nrow(d), big.mark=",")`** country pairs and has an R-squared of **`r round(summary(fit)$r.squared, 3)`**, so it accounts for about `r round(100 * summary(fit)$r.squared, 1)`% of the variation in log trade value. Economic size has by far the largest coefficient (**+`r round(ct["Combined GDP (economic)", 1], 3)`**), followed by distance (**`r round(ct["Distance (control)", 1], 3)`**). That matches expectation: bigger economies trade more, and distance is a barrier.
+
+The cultural results are smaller and more complicated. The power-distance gap is **`r round(ct["Power-distance gap (culture)", 1], 3)`**, so countries with similar attitudes toward hierarchy trade somewhat more once everything else is held fixed. The individualism gap is **+`r round(ct["Individualism gap (culture)", 1], 3)`**: after the other factors are in the model, countries that *differ* in individualism tend to trade more. That looks different from the positive individualism assortativity we saw in the backbone. One possible explanation is that culturally different economies can complement each other, but our analysis does not test that directly.
+
+The GDP-per-capita gap is `r round(ct["GDP-per-capita gap (economic)", 1], 3)`, shared language (+`r round(ct["Shared language (control)", 1], 3)`) and common borders (+`r round(ct["Border (control)", 1], 3)`) are positively associated with trade, and colonial ties are close to zero (+`r round(ct["Colonial tie (control)", 1], 3)`) and not statistically significant. Overall, culture contributes to the model, but economic size and distance have much larger estimated relationships with trade volume.
+
+An important caveat is that country pairs are not independent: the same country appears in many pairs, so ordinary standard errors understate uncertainty. We therefore focus on the direction and relative size of the coefficients, not the tiny p-values.
+
+## Do countries with similar profiles trade together?
+
+So far we grouped countries by their actual trade. Now we come at the question from the other direction: what happens if we group them by their cultural and economic profiles instead? We build a **two-mode (affiliation) network** connecting countries to categories: power distance (low, mid, high), individualism (collectivist, mixed, individualist), GDP per capita (four income levels), trade openness (three levels) and a presence-only "high inequality" category. The income levels are quartiles of our own sample, not official World Bank classifications, and a country with no Gini value is treated as not belonging to the high-inequality category.
+
+A country can belong to several categories at once, so we can compare overall profiles. To measure similarity we use **Jaccard**, which counts the categories two countries share and ignores categories both lack. This avoids the double-zero problem from our groceries lab, where shared absences make unlike observations look alike. We cluster with Ward's hierarchical method on 1 minus Jaccard and cut the tree into five profile clusters.
+
+
+```{r twomode}
+# ---- 13. FIGURE 3: two-mode network -> Jaccard -> hierarchical clusters ----------
+# countries (rows) x categories (columns). A country is IN a category or it is not.
+tert3 <- function(x, labs) cut(x, quantile(x, 0:3 / 3), labels = labs, include.lowest = TRUE)
+quart <- function(x, labs) cut(x, quantile(x, 0:4 / 4), labels = labs, include.lowest = TRUE)
+cats <- data.frame(
+  PDI    = tert3(att$pdi,  c("Low power distance", "Mid power distance", "High power distance")),
+  IDV    = tert3(att$idv,  c("Collectivist", "Mixed IDV", "Individualist")),
+  Income = quart(att$gdppc, c("Lower income", "Lower-mid income", "Upper-mid income", "High income")),
+  Open   = tert3(att$openness, c("Closed economy", "Mid openness", "Open economy"))
+)
+A <- do.call(cbind, lapply(cats, function(f) sapply(levels(f), function(l) as.numeric(f == l))))
+# "high inequality" is a presence-only category (World Bank: Gini > 40); missing Gini = not in the category
+A <- cbind(A, `High inequality` = as.numeric(!is.na(att$gini) & att$gini >= 40))
+rownames(A) <- att$iso3
+
+# same function as the in-class activity
+two_mode_sims <- function(A, mode = c("rows", "cols")) {
+  mode <- match.arg(mode)
+  if (mode == "cols") A <- t(A)
+  A <- as.matrix(A)
+  m <- ncol(A); deg <- rowSums(A)
+  a <- tcrossprod(A); b <- deg - a; cc <- t(b); dd <- m - a - b - cc
+  list(count = a, jaccard = a / (a + b + cc), matching = (a + dd) / (a + b + cc + dd),
+       cosine = a / sqrt(outer(deg, deg)))
+}
+S2 <- two_mode_sims(A, "rows")
+Dj <- 1 - S2$jaccard
+hc <- hclust(as.dist(Dj), method = "ward.D2")
+kk <- 5
+grp <- cutree(hc, kk)
+cat("\nCountry profile clusters (Jaccard, Ward):\n"); print(split(names(grp), grp))
+Sj <- S2$jaccard; diag(Sj) <- NA
+brk <- unique(quantile(Sj, probs = seq(0, 1, length.out = 11), na.rm = TRUE))
+```
+
+```{r ward-check, echo=FALSE}
+# sensitivity check: Ward's method is designed for Euclidean distances, so compare with average linkage
+grp_avg <- cutree(hclust(as.dist(Dj), method = "average"), kk)
+agree <- compare(grp, grp_avg, method = "nmi")
+```
+
+```{r fig3-draw, fig.keep = "none"}
+png(file.path(out_dir, "fig3_jaccard_heatmap.png"), width = 3000, height = 3200, res = 300)
+par(oma = c(0, 0, 3, 0))
+heatmap(Sj, Rowv = as.dendrogram(hc), Colv = as.dendrogram(hc), symm = TRUE,
+        col = hcl.colors(length(brk) - 1, "YlGnBu", rev = TRUE), breaks = brk,
+        margins = c(6, 6), cexRow = 0.45, cexCol = 0.45,
+        main = "")
+mtext("Countries with similar cultural and economic profiles (Jaccard similarity; dark = more alike)",
+      outer = TRUE, side = 3, line = 0.5, font = 2, cex = 1)
+dev.off()
+fwrite(data.table(country = names(grp), profile_cluster = grp, trade_group = V(g)$comm[match(names(grp), V(g)$name)]),
+       file.path(out_dir, "results_profile_clusters.csv"))
+
+```
+
+```{r fig3-show, echo = FALSE, out.width = "90%"}
+knitr::include_graphics(file.path(out_dir, "fig3_jaccard_heatmap.png"))
+```
+
+The heatmap shows several distinct blocks of countries with similar profiles. One of the clearest holds relatively wealthy, individualist, low-power-distance countries such as Germany, the United States, the United Kingdom, the Netherlands and Sweden. The clusters of more collectivist and higher-power-distance countries are less uniform, which suggests more variation in their economic and cultural profiles.
+
+Ward's method is designed for Euclidean distances, so as a sensitivity check we re-clustered with average linkage. The two five-cluster solutions agree closely (NMI = `r round(agree, 2)`), so the clusters are not an artifact of the linkage choice.
+
+When we compare these profile clusters with the Louvain trading communities, we find some overlap but not a clean match: countries with similar cultural and economic profiles do not necessarily belong to the same trading community. That fits the NMI results above, where GDP per capita and openness aligned with the communities more than the cultural dimensions did.
+
+## How sensitive are our findings to analytical choices?
+
+Our results depend partly on how we build the network and define the sample, so we changed one assumption at a time and re-ran the key numbers. We changed how many partners the backbone keeps (top 3 and top 10), removed the United States, China and Germany, and re-ran the gravity model after excluding pairs that share a border, pairs that share an official language, and pairs that are 3,000 km apart or closer. The modularity values here use the same log-transformed weights as the main Louvain analysis, so they can be compared with it directly. The checks go in a table, not more figures.
+
+
+```{r robust}
+# ---- 14. ROBUSTNESS TABLE: do the findings survive edge cases? ---------------------
+# Not a figure: one compact table for the limitations section. Each row changes ONE
+# assumption and re-runs the key results. Saved to output/results_robustness.csv.
+make_backbone <- function(gf, K) {
+  ed <- as.data.table(as_data_frame(gf, what = "edges"))
+  lg <- rbind(ed[, .(from, to, weight)], ed[, .(from = to, to = from, weight)])
+  tp <- lg[order(-weight), head(.SD, K), by = from]
+  kk <- unique(tp[, paste(pmin(from, to), pmax(from, to))])
+  em <- ends(gf, E(gf)); ka <- paste(pmin(em[, 1], em[, 2]), pmax(em[, 1], em[, 2]))
+  subgraph_from_edges(gf, which(ka %in% kk), delete.vertices = FALSE)
+}
+net_stats <- function(gg) {
+  gg <- delete_vertices(gg, which(degree(gg) == 0))
+  w <- log10(E(gg)$weight); w <- w - min(w) + 1     # same transformed weights as the main Louvain run
+  q <- max(sapply(1:20, function(s) { set.seed(s); modularity(cluster_louvain(gg, weights = w)) }))
+  r <- function(a) assortativity(gg, values = vertex_attr(gg, a), directed = FALSE)
+  c(countries = vcount(gg), ties = ecount(gg), Q = q,
+    r_pdi = r("pdi"), r_idv = r("idv"), r_gdp = r("lgdp"), r_gdppc = r("lgdppc"))
+}
+grav_stats <- function(dd) {
+  Xs <- data.frame(pdi = dd$d_pdi, idv = dd$d_idv, gdppc = dd$d_gdppc, size = dd$size,
+                   dist = dd$ldist, lang = dd$lang, col = dd$colony, bord = dd$contig)
+  Xs <- Xs[, sapply(Xs, function(z) sd(z, na.rm = TRUE) > 0), drop = FALSE]
+  f <- lm(dd$ltrade ~ ., data = as.data.frame(scale(Xs)))
+  cf <- summary(f)$coefficients
+  c(gap_pdi = unname(cf["pdi", 1]), gap_idv = unname(cf["idv", 1]), size = unname(cf["size", 1]))
+}
+hubs <- c("USA", "CHN", "DEU")
+rows <- list()
+add <- function(label, gg, dd) rows[[length(rows) + 1]] <<- c(list(check = label), as.list(net_stats(gg)), as.list(grav_stats(dd)))
+
+add(sprintf("Baseline (top %d partners)", K_PARTNERS), g, d)
+add("Sparser backbone (top 3 partners)", make_backbone(g_full, 3), d)
+add("Denser backbone (top 10 partners)", make_backbone(g_full, 10), d)
+noh <- delete_vertices(g, hubs)
+add("Drop the 3 biggest hubs (USA, CHN, DEU)", noh, d[!(a %in% hubs | b %in% hubs)])
+add("Drop pairs that share a border", g, d[contig == 0 | is.na(contig)])
+add("Drop pairs that share a language", g, d[lang == 0 | is.na(lang)])
+add("Only pairs >3000 km apart", g, d[dist > 3000])
+rb <- data.table::rbindlist(lapply(rows, as.data.frame), fill = TRUE)
+rb[, (names(rb)[-1]) := lapply(.SD, function(z) round(as.numeric(z), 3)), .SDcols = names(rb)[-1]]
+fwrite(rb, file.path(out_dir, "results_robustness.csv"))
+```
+
+```{r robust-table, echo = FALSE}
+knitr::kable(rb, digits = 3,
+  col.names = c("Check", "Countries", "Ties", "Modularity (Q)", "r power distance", "r individualism",
+                "r GDP", "r GDP per capita", "Gap: power distance", "Gap: individualism", "Combined GDP"),
+  caption = "Robustness checks. r = assortativity; 'Gap' and 'Combined GDP' are gravity-model coefficients. The gravity model uses all country pairs, so its columns do not change when only the backbone changes.")
+```
+
+With only each country's three strongest partners, cultural assortativity rises to about `r round(rb$r_pdi[2], 2)` for power distance and `r round(rb$r_idv[2], 2)` for individualism. With ten partners it falls to `r round(rb$r_pdi[3], 3)` and `r round(rb$r_idv[3], 3)`. So cultural similarity is most pronounced among a country's strongest trading relationships and fades as weaker partners are included.
+
+When we remove the United States, China and Germany, power-distance assortativity stays positive (`r round(rb$r_pdi[4], 3)`) and individualism assortativity rises to `r round(rb$r_idv[4], 3)`, so the cultural pattern is not driven only by the largest hubs. GDP assortativity stays negative in every version, which supports the idea that economies of different sizes often form important trading relationships.
+
+In the gravity model the power-distance coefficient stays close to `r round(rb$gap_pdi[1], 2)` and the individualism coefficient close to +`r round(rb$gap_idv[1], 2)`, and economic size remains the largest coefficient. These checks raise our confidence that the main patterns don't depend entirely on the five-partner threshold, on the major hubs, or on a subset of geographically and linguistically connected countries. They also show that the *size* of the cultural assortativity depends on how narrowly we define an important trade relationship.
+
+# Limitations
+
+The results hold up across several analytical choices, but there are limits to what we can conclude.
+
+- **Sample.** Our sample has only `r length(S)` of the original `r n_all` countries and territories, and the excluded countries tend to have lower GDP per capita, so the findings may describe wealthier economies better.
+- **Culture measure.** Hofstede's scores are national-level numbers. They can't capture cultural variation within a country, and the underlying surveys may not reflect present-day conditions.
+- **One year of data.** We can't tell whether cultural similarity leads to new trade relationships or whether those relationships change over time.
+- **Circular causation.** Trade can itself spread culture: countries that trade a lot exchange goods, media and ideas, and cultural goods such as films, music and clothing are themselves traded. Culture may shape trade and trade may shape culture, and our data can't separate the two.
+- **Simplified network.** The backbone drops many smaller connections. The robustness checks vary the threshold, but the network is still a simplified picture of world trade.
+- **Regression.** The gravity model doesn't account for dependence between country pairs, or for trade agreements, tariffs, industrial specialization and supply chains.
+
+We therefore read our findings as evidence of *association*, not proof that particular cultural or economic traits cause countries to trade.
+
+# Conclusion
+
+We began by asking whether culture or economic power better explains the structure of global trade. The answer depends on which part of trade we look at.
+
+Cultural similarity is clearly present among major trading partners: countries with comparable power distance and individualism are connected more often than random cultural assignments would predict. Economic prosperity and openness, however, line up more closely with the broader trading communities. And when we look at how much countries actually trade, while accounting for geography and other characteristics, economic size and distance have the largest estimated relationships. Culture still adds information, but its relationship with trade volume is smaller and doesn't consistently favor cultural similarity.
+
+What we found most interesting is that culturally similar countries can have strong trading relationships without belonging to the same economic community, and culturally different countries can trade heavily when economic conditions support it. Global trade is not organized by culture or by economic power alone. Cultural characteristics help describe *who connects with whom*, while economic capacity and geography are more strongly associated with *how large* those connections are.
+
+**What we would do next.** Use several years of data to see whether trade changes come before or after cultural similarity, try other culture frameworks (such as the World Values Survey), analyse trade by product category (for example, cultural goods separately from raw materials), add a geographic base map under the network, and use a model designed for dependent network data, such as an exponential random graph model.
